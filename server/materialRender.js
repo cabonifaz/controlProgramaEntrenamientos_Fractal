@@ -281,7 +281,7 @@ export function parsePastedContent(text) {
     list.forEach((t) => { if (t && typeof t === 'object') temas.push(t) })
   }
   try {
-    collect(JSON.parse(source.replace(/^﻿/, '').trim()))
+    collect(JSON.parse(source.replace(/^\uFEFF/, '').trim()))
     return { temas, failures }
   } catch {
     // no es JSON puro: se buscan bloques ``` o el JSON dentro del texto

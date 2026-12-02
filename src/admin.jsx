@@ -71,6 +71,7 @@ const ERROR_MESSAGES = {
   schedule_not_configured: 'Este grupo todavía no tiene un horario semanal. Ve a "Ver horario" (o al horario semanal del programa) y arrastra al menos un bloque antes de generar fechas.',
   schedule_generation_failed: 'No se pudieron generar las fechas con el horario configurado.',
   date_is_holiday: 'Esa fecha es un feriado.',
+  sso_tenant_in_use: 'Ese ID del Baúl ya está asignado a otro tenant.',
   slot_not_available: 'Esa fecha ya no está libre. Elige otra.',
   topic_not_reschedulable: 'Esta clase ya se dictó o se canceló: no se puede reprogramar.',
   reschedule_not_pending: 'Esta reprogramación ya se resolvió.',
@@ -439,6 +440,34 @@ function TenantLoginLink({ slug }) {
 
 const EMPTY_TENANT_FORM = { name: '', slug: '', contactUserId: '', timezone: '' }
 
+// Identificador del tenant en el Baul (claim tenant_id del SSO). Sin el, los
+// usuarios de este tenant no pueden entrar por el Baul.
+function SsoTenantField({ token, tenant, onSaved, onError }) {
+  const [value, setValue] = useState(tenant.sso_tenant_id || '')
+  const [busy, setBusy] = useState(false)
+  useEffect(() => { setValue(tenant.sso_tenant_id || '') }, [tenant.sso_tenant_id])
+  const dirty = value.trim() !== (tenant.sso_tenant_id || '')
+  async function save(e) {
+    e.preventDefault()
+    if (!dirty || busy) return
+    setBusy(true)
+    try {
+      await apiRequest(`/api/tenants/${tenant.id}/sso`, { method: 'PUT', token, body: { ssoTenantId: value.trim() || null } })
+      onSaved()
+    } catch (err) {
+      onError(err.message)
+    } finally {
+      setBusy(false)
+    }
+  }
+  return (
+    <form className="sso-tenant-field" onSubmit={save}>
+      <input aria-label={`ID en el Baúl de ${tenant.name}`} value={value} onChange={(e) => setValue(e.target.value)} placeholder="Sin vincular" maxLength={100} pattern="[A-Za-z0-9._:\-]*" />
+      {dirty && <button type="submit" className="btn-mini" disabled={busy}>{busy ? 'Guardando…' : 'Guardar'}</button>}
+    </form>
+  )
+}
+
 export function TenantsPanel({ session, navigate }) {
   const { token } = session
   const { items, error, loading, reload } = useList('/api/tenants', token)
@@ -516,7 +545,7 @@ export function TenantsPanel({ session, navigate }) {
         {loading ? <p className="muted">Cargando…</p> : (
           <div className="table-fit">
           <table className="admin-table">
-            <thead><tr><th>Nombre</th><th>Slug</th><th>Estado</th><th>Contacto</th><th>Logo</th><th>Color</th><th>Link de acceso</th><th><span className="sr-only">Acciones</span></th></tr></thead>
+            <thead><tr><th>Nombre</th><th>Slug</th><th>Estado</th><th>Contacto</th><th>Logo</th><th>Color</th><th>Link de acceso</th><th title="tenant_id que envía el SSO del Baúl">ID en el Baúl</th><th><span className="sr-only">Acciones</span></th></tr></thead>
             <tbody>
               {items.map((t) => (
                 <tr key={t.id}>
@@ -535,6 +564,7 @@ export function TenantsPanel({ session, navigate }) {
                   <td><LogoUploader session={session} tenantId={t.id} currentLogoUrl={t.logo_path ? `/uploads/${t.logo_path}` : null} onUploaded={reload} /></td>
                   <td><BrandColorPicker session={session} tenantId={t.id} currentColor={t.brand_color} onSaved={reload} /></td>
                   <td><TenantLoginLink slug={t.slug} /></td>
+                  <td><SsoTenantField token={token} tenant={t} onSaved={reload} onError={setFormError} /></td>
                   <td className="row-actions stack">
                     <button className="btn-mini" onClick={() => navigate?.('Usuarios', { tenantId: t.id })} title={`Ver los usuarios de ${t.name}`}>Usuarios ({t.user_count ?? 0})</button>
                     <button className="btn-mini" onClick={() => toggleStatus(t)}>{t.status_code === 'active' ? 'Desactivar' : 'Activar'}</button>
@@ -1874,15 +1904,14 @@ function MaterialPromptBuilder({ session, componentId, onImported }) {
             ? 'La IA genera todos los temas de una vez y entrega un único ZIP. Súbelo aquí con "Subir ZIP".'
             : 'Con temarios largos, la IA entrega por lotes: escribe "continuar" hasta que entregue el ZIP. Luego súbelo aquí con "Subir ZIP".'}
       </p>
-      {options.mode === 'paste' && <MaterialContentImport session={session} componentId={componentId} onImported={onImported} />}
+      {options.mode === 'paste' && <MaterialContentImport componentId={componentId} onImported={onImported} />}
     </div>
   )
 }
 
 // Pega la respuesta de la IA (JSON de uno o varios temas). Se acumula por
 // lotes: cada importacion agrega o reemplaza temas sobre lo ya importado.
-function MaterialContentImport({ session, componentId, onImported }) {
-  const { token } = session
+function MaterialContentImport({ componentId, onImported }) {
   const [text, setText] = useState('')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
@@ -1891,7 +1920,8 @@ function MaterialContentImport({ session, componentId, onImported }) {
   async function importContent(content) {
     const response = await fetch(`/api/components/${componentId}/material/content`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+      credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ content }),
     })
     const body = await response.json().catch(() => ({}))

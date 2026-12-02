@@ -60,7 +60,12 @@ export function passwordProblem(password) {
   return null
 }
 
-export function registerInvitationRoutes(app) {
+// Con el SSO del Baul activo nadie crea contrasena: se entra desde el Baul.
+// Excepcion: un administrador cuando el respaldo de emergencia esta habilitado.
+const ADMIN_ROLE_CODES = new Set(['super_admin', 'tenant_admin'])
+const passwordAllowed = (sso, roleCode) => !sso || sso.legacyPolicy === 'all' || (sso.legacyPolicy === 'admins' && ADMIN_ROLE_CODES.has(roleCode))
+
+export function registerInvitationRoutes(app, { sso = null } = {}) {
   // "Olvide mi clave": siempre responde lo mismo, exista o no el correo.
   app.post('/api/public/password-reset', async (req, res) => {
     const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : ''
@@ -134,6 +139,8 @@ export function registerInvitationRoutes(app) {
         data: {
           fullName: row.full_name, email: row.email, roleLabel: row.role_label, expiresAt: row.expires_at,
           isReset: Boolean(row.has_password),
+          sso: Boolean(sso?.active),
+          passwordAllowed: passwordAllowed(sso, row.role_code),
           tenant: row.tenant_name
             ? { name: row.tenant_name, slug: row.tenant_slug, logoUrl: row.tenant_logo_path ? `/uploads/${row.tenant_logo_path}` : null, brandColor: row.tenant_brand_color }
             : null,
@@ -149,6 +156,10 @@ export function registerInvitationRoutes(app) {
     const problem = passwordProblem(password)
     if (problem) return res.status(400).json({ message: problem })
     try {
+      if (!passwordAllowed(sso, null)) {
+        const [inv] = await callProcedure('sp_user_invitations_get', { p_token_hash: hashToken(req.params.token) })
+        if (!passwordAllowed(sso, inv?.role_code)) return res.status(409).json({ message: 'sso_enabled' })
+      }
       const [row] = await callProcedure('sp_user_invitations_accept', {
         p_token_hash: hashToken(req.params.token), p_password_hash: await hashPassword(password),
       })

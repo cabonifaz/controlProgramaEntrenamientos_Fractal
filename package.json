@@ -11,7 +11,11 @@
     "seed:superadmin": "node server/scripts/seedSuperadmin.js",
     "db:apply-schema": "node database/run-schema.js",
     "db:verify-schema": "node database/verify-schema.js",
-    "db:create-app-users": "node database/create-app-users.js"
+    "db:create-app-users": "node database/create-app-users.js",
+    "lint": "eslint .",
+    "test": "node --test --test-reporter=spec test/sso.test.js",
+    "test:db": "node --test --test-reporter=spec test/sso.db.test.js",
+    "audit:deps": "npm audit --omit=dev"
   },
   "dependencies": {
     "@vitejs/plugin-react": "latest",
@@ -19,15 +23,29 @@
     "dotenv": "latest",
     "exceljs": "^4.4.0",
     "express": "latest",
+    "express-rate-limit": "8.7.5",
+    "helmet": "8.3.0",
     "html-to-image": "^1.11.13",
+    "jose": "6.2.19",
     "jsonwebtoken": "latest",
     "jszip": "^3.10.2",
     "lucide-react": "latest",
     "multer": "latest",
     "mysql2": "latest",
+    "openid-client": "6.9.1",
     "react": "latest",
     "react-dom": "latest",
     "swagger-ui-dist": "5.17.14",
     "vite": "latest"
+  },
+  "devDependencies": {
+    "@eslint/js": "9.39.5",
+    "eslint": "9.39.5",
+    "eslint-plugin-react": "7.37.5",
+    "eslint-plugin-react-hooks": "7.1.1",
+    "globals": "17.15.0"
+  },
+  "overrides": {
+    "uuid": "^11.1.1"
   }
 }

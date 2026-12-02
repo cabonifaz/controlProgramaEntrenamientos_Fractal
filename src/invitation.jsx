@@ -1,5 +1,4 @@
 import React, { useEffect, useState } from 'react'
-import { saveSession } from './session'
 import { readableTextOn } from './palette'
 
 // Pagina publica del enlace de invitacion (/invitacion/<token>): la persona
@@ -13,6 +12,7 @@ export function getInvitationRoute() {
 
 const INVITATION_ERRORS = {
   invitation_invalid: 'Este enlace no es válido o fue reemplazado por uno más nuevo. Pide a tu administrador que te genere otro.',
+  sso_enabled: 'Tu acceso es por el Baúl: no necesitas crear una contraseña.',
   invitation_used: 'Este enlace ya se usó. Si ya creaste tu contraseña, inicia sesión.',
   invitation_expired: 'Este enlace venció. Pide a tu administrador que te genere uno nuevo.',
   password_too_short: 'La contraseña debe tener al menos 8 caracteres.',
@@ -20,7 +20,6 @@ const INVITATION_ERRORS = {
   password_needs_letters_and_numbers: 'La contraseña debe combinar letras y números.',
 }
 
-const roleKeyByCode = { student: 'student', instructor: 'instructor', tenant_admin: 'admin', super_admin: 'superAdmin' }
 
 function passwordChecks(password) {
   return [
@@ -52,7 +51,7 @@ export function InvitationApp({ token }) {
   }, [token])
 
   const data = state.data
-  const brand = data?.tenant?.brandColor || '#087fb8'
+  const brand = data?.tenant?.brandColor || '#066b9c'
   const checks = passwordChecks(password)
   const mismatch = confirm.length > 0 && confirm !== password
 
@@ -73,10 +72,8 @@ export function InvitationApp({ token }) {
       const login = await fetch('/api/auth/login', {
         method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ email: body.data.email, password }),
       })
-      const session = await login.json().catch(() => ({}))
-      const role = roleKeyByCode[session.user?.roleCode]
-      if (login.ok && role) saveSession({ role, token: session.token, profile: session.user }, true)
-      window.location.replace('/')
+      // La sesion queda en una cookie del servidor; la app la lee al cargar.
+      window.location.replace(login.ok ? '/' : (data?.tenant?.slug ? `/t/${data.tenant.slug}` : '/'))
     } catch (err) {
       setFormError(INVITATION_ERRORS[err.message] || 'No se pudo guardar la contraseña. Inténtalo de nuevo.')
       setSaving(false)
@@ -103,7 +100,16 @@ export function InvitationApp({ token }) {
           </div>
         )}
 
-        {state.status === 'ready' && (
+        {state.status === 'ready' && data.sso && !data.passwordAllowed && (
+          <div className="invite-message">
+            <p className="invite-kicker">Te damos la bienvenida</p>
+            <h1>¡Hola, {data.fullName}!</h1>
+            <p>Tu cuenta ya está lista. En esta organización se ingresa con tu usuario del <strong>Baúl</strong>: no necesitas crear una contraseña.</p>
+            <a className="invite-link invite-link-primary" href="/auth/sso/login">Entrar desde el Baúl</a>
+          </div>
+        )}
+
+        {state.status === 'ready' && !(data.sso && !data.passwordAllowed) && (
           <form onSubmit={handleSubmit} noValidate>
             <p className="invite-kicker">{data.isReset ? 'Nueva contraseña' : 'Te damos la bienvenida'}</p>
             <h1>{data.isReset ? `Hola, ${data.fullName}` : `¡Hola, ${data.fullName}!`}</h1>

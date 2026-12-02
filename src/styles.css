@@ -1519,3 +1519,11 @@ p.sch-warn{margin:0 0 10px}
 .rs-options .rs-option{margin:0}
 .rs-admin-lead{margin:0;font-size:14px;color:#3d4f59}
 .rs-summary{margin:0;font-size:14px;color:var(--deep)}
+.form-row-end{justify-content:flex-end}
+.login-emergency{margin:0;padding:10px 12px;border-radius:8px;background:#fff4e5;color:#5a3500;font-size:13.5px;line-height:1.5}
+.login-emergency a{color:#06425e;font-weight:700}
+.invite-link-primary{display:flex;align-items:center;justify-content:center;min-height:48px;margin-top:18px;border-radius:10px;background:var(--brand);color:var(--on-brand,#fff);text-decoration:none}
+.invite-link-primary:focus-visible{outline:3px solid color-mix(in srgb,var(--brand) 45%,#000);outline-offset:2px}
+.sso-tenant-field{display:flex;gap:6px;align-items:center;margin:0}
+.sso-tenant-field input{width:150px;height:34px;border:1px solid var(--line);border-radius:7px;padding:0 9px;font:inherit;font-size:13px;color:var(--ink);background:#fff;margin:0}
+.sso-tenant-field input::placeholder{color:#6b7a83}

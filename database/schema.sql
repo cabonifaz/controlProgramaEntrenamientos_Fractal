@@ -416,6 +416,42 @@ CREATE TABLE IF NOT EXISTS class_reschedules (
   CONSTRAINT chk_resched_status CHECK (status IN ('pending', 'applied', 'rejected', 'withdrawn', 'superseded'))
 );
 
+-- Sesiones del navegador (SSO del Baul o login antiguo). La cookie lleva un
+-- valor aleatorio; aqui solo se guarda su SHA-256, asi que una copia de la
+-- tabla no sirve para entrar. El id_token solo se usa como id_token_hint al
+-- cerrar sesion en el SSO.
+CREATE TABLE IF NOT EXISTS user_sessions (
+  id_hash CHAR(64) PRIMARY KEY,
+  user_id BIGINT UNSIGNED NOT NULL,
+  tenant_id BIGINT UNSIGNED NULL,
+  role_code VARCHAR(40) NOT NULL,
+  base_role_code VARCHAR(40) NULL,
+  base_tenant_id BIGINT UNSIGNED NULL,
+  auth_method VARCHAR(20) NOT NULL,
+  id_token TEXT NULL,
+  ip_address VARCHAR(64) NULL,
+  user_agent VARCHAR(255) NULL,
+  created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  expires_at DATETIME NOT NULL,
+  KEY ix_user_sessions_user (user_id),
+  KEY ix_user_sessions_expires (expires_at),
+  CONSTRAINT fk_user_sessions_user FOREIGN KEY (user_id) REFERENCES users(id)
+);
+
+-- Inicio de login OIDC en curso (state, nonce, PKCE): vive 10 minutos y se
+-- borra al usarse. Indexado por el SHA-256 de la cookie de la transaccion.
+CREATE TABLE IF NOT EXISTS sso_auth_requests (
+  id_hash CHAR(64) PRIMARY KEY,
+  state VARCHAR(128) NOT NULL,
+  nonce VARCHAR(128) NOT NULL,
+  code_verifier VARCHAR(128) NOT NULL,
+  return_to VARCHAR(512) NULL,
+  created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  expires_at DATETIME NOT NULL,
+  KEY ix_sso_auth_requests_expires (expires_at)
+);
+
+
 CREATE TABLE IF NOT EXISTS slack_reminders (
   id BIGINT UNSIGNED PRIMARY KEY AUTO_INCREMENT,
   program_id BIGINT UNSIGNED NOT NULL,
@@ -999,6 +1035,16 @@ DROP PROCEDURE IF EXISTS sp_external_instructor_hours;
 DROP PROCEDURE IF EXISTS sp_programs_schedule_close;
 DROP PROCEDURE IF EXISTS sp_topics_apply_plan;
 DROP PROCEDURE IF EXISTS sp_program_windows_list;
+DROP PROCEDURE IF EXISTS sp_migrate_sso_v1;
+DROP PROCEDURE IF EXISTS sp_sso_resolve_login;
+DROP PROCEDURE IF EXISTS sp_sso_access_lookup;
+DROP PROCEDURE IF EXISTS sp_session_create;
+DROP PROCEDURE IF EXISTS sp_session_get;
+DROP PROCEDURE IF EXISTS sp_session_set_role;
+DROP PROCEDURE IF EXISTS sp_session_delete;
+DROP PROCEDURE IF EXISTS sp_sso_request_create;
+DROP PROCEDURE IF EXISTS sp_sso_request_take;
+DROP PROCEDURE IF EXISTS sp_tenants_set_sso;
 DROP PROCEDURE IF EXISTS sp_auth_student_context;
 DROP PROCEDURE IF EXISTS sp_admin_dashboard;
 DROP PROCEDURE IF EXISTS sp_admin_dashboard_agenda;
@@ -1629,7 +1675,7 @@ BEGIN
     SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'not_authorized';
   END IF;
 
-  SELECT t.id, t.name, t.slug, t.contact_user_id,
+  SELECT t.id, t.name, t.slug, t.sso_tenant_id, t.contact_user_id,
          COALESCE(cu.full_name, t.contact_name) AS contact_name, COALESCE(cu.email, t.contact_email) AS contact_email,
          t.timezone, t.logo_path, t.brand_color,
          ts.code AS status_code, ts.label AS status_label, t.created_at,
@@ -7701,6 +7747,175 @@ END$$
 CREATE PROCEDURE sp_dashboard_get(IN p_user_id BIGINT, IN p_role VARCHAR(80), IN p_tenant_id BIGINT)
 BEGIN
   SELECT p_role AS role_code, p_user_id AS user_id, p_tenant_id AS tenant_id;
+END$$
+
+
+-- ===================== SSO con el Baul =====================
+
+CREATE PROCEDURE sp_migrate_sso_v1()
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name = 'users' AND column_name = 'sso_subject') THEN
+    ALTER TABLE users ADD COLUMN sso_subject VARCHAR(255) NULL AFTER email, ADD UNIQUE KEY uq_users_sso_subject (sso_subject);
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name = 'tenants' AND column_name = 'sso_tenant_id') THEN
+    ALTER TABLE tenants ADD COLUMN sso_tenant_id VARCHAR(100) NULL AFTER slug, ADD UNIQUE KEY uq_tenants_sso_tenant (sso_tenant_id);
+  END IF;
+END$$
+
+-- Decide si una identidad del Baul puede entrar. Busca por sso_subject; si no
+-- hay, por correo dentro del tenant del token y vincula el sub. El rol SIEMPRE
+-- es el de esta app. Nunca crea usuarios.
+-- result: ok | not_found | tenant_mismatch | inactive | subject_conflict
+CREATE PROCEDURE sp_sso_resolve_login(
+  IN p_subject VARCHAR(255), IN p_email VARCHAR(190), IN p_sso_tenant_id VARCHAR(100), IN p_superadmin_sso_tenant VARCHAR(100)
+)
+BEGIN
+  DECLARE v_user_id BIGINT UNSIGNED DEFAULT NULL;
+  DECLARE v_by_email BOOLEAN DEFAULT FALSE;
+  DECLARE v_subject VARCHAR(255);
+  DECLARE v_role VARCHAR(80);
+  DECLARE v_tenant_sso VARCHAR(100);
+  DECLARE v_active BOOLEAN DEFAULT FALSE;
+  DECLARE v_result VARCHAR(40);
+
+  SELECT id INTO v_user_id FROM users WHERE sso_subject = p_subject AND is_deleted = FALSE LIMIT 1;
+  IF v_user_id IS NULL AND p_email IS NOT NULL AND p_email <> '' THEN
+    SELECT id INTO v_user_id FROM users WHERE email = p_email AND is_deleted = FALSE LIMIT 1;
+    SET v_by_email = v_user_id IS NOT NULL;
+  END IF;
+
+  IF v_user_id IS NULL THEN
+    SET v_result = 'not_found';
+  ELSE
+    SELECT u.sso_subject, v.code, t.sso_tenant_id, (u.is_active AND (t.id IS NULL OR ts.code = 'active'))
+      INTO v_subject, v_role, v_tenant_sso, v_active
+    FROM users u
+    JOIN master_catalog_values v ON v.id = u.role_id
+    LEFT JOIN tenants t ON t.id = u.tenant_id AND t.is_deleted = FALSE
+    LEFT JOIN master_catalog_values ts ON ts.id = t.status_id
+    WHERE u.id = v_user_id;
+
+    IF v_by_email AND v_subject IS NOT NULL AND v_subject <> p_subject THEN
+      SET v_result = 'subject_conflict';
+    ELSEIF NOT ((v_role = 'super_admin' AND p_superadmin_sso_tenant IS NOT NULL AND p_superadmin_sso_tenant <> '' AND p_sso_tenant_id = p_superadmin_sso_tenant)
+                OR (v_role <> 'super_admin' AND v_tenant_sso IS NOT NULL AND v_tenant_sso = p_sso_tenant_id)) THEN
+      SET v_result = 'tenant_mismatch';
+    ELSEIF NOT v_active THEN
+      SET v_result = 'inactive';
+    ELSE
+      SET v_result = 'ok';
+      IF v_by_email THEN
+        UPDATE users SET sso_subject = p_subject, updated_at = NOW() WHERE id = v_user_id;
+      END IF;
+    END IF;
+  END IF;
+
+  SELECT v_result AS result, u.id AS user_id, u.tenant_id, u.full_name, u.email, v.code AS role_code
+  FROM (SELECT 1 AS one) x
+  LEFT JOIN users u ON u.id = v_user_id
+  LEFT JOIN master_catalog_values v ON v.id = u.role_id;
+END$$
+
+-- Consulta del Baul: existe/activo/rol de un correo dentro de un tenant del
+-- Baul. Siempre la misma consulta (exista o no) para no delatar por tiempos.
+CREATE PROCEDURE sp_sso_access_lookup(IN p_email VARCHAR(190), IN p_sso_tenant_id VARCHAR(100), IN p_superadmin_sso_tenant VARCHAR(100))
+BEGIN
+  SELECT (u.id IS NOT NULL) AS user_exists,
+         COALESCE(u.is_active AND (t.id IS NULL OR ts.code = 'active'), FALSE) AS user_active,
+         IF(u.id IS NULL, NULL, v.code) AS role_code
+  FROM (SELECT 1 AS one) x
+  LEFT JOIN (users u
+             JOIN master_catalog_values v ON v.id = u.role_id
+             LEFT JOIN tenants t ON t.id = u.tenant_id AND t.is_deleted = FALSE
+             LEFT JOIN master_catalog_values ts ON ts.id = t.status_id)
+    ON u.email = p_email AND u.is_deleted = FALSE
+   AND ((v.code = 'super_admin' AND p_superadmin_sso_tenant IS NOT NULL AND p_superadmin_sso_tenant <> '' AND p_sso_tenant_id = p_superadmin_sso_tenant)
+        OR (v.code <> 'super_admin' AND t.sso_tenant_id = p_sso_tenant_id))
+  LIMIT 1;
+END$$
+
+-- Crea una sesion nueva. p_replace_hash: la sesion anterior del navegador se
+-- elimina (regeneracion del ID al loguear). Limpia las vencidas.
+CREATE PROCEDURE sp_session_create(
+  IN p_id_hash CHAR(64), IN p_user_id BIGINT UNSIGNED, IN p_tenant_id BIGINT UNSIGNED, IN p_role_code VARCHAR(40),
+  IN p_auth_method VARCHAR(20), IN p_id_token TEXT, IN p_ttl_minutes INT, IN p_ip VARCHAR(64), IN p_user_agent VARCHAR(255),
+  IN p_replace_hash CHAR(64)
+)
+BEGIN
+  DELETE FROM user_sessions WHERE expires_at <= NOW();
+  IF p_replace_hash IS NOT NULL THEN
+    DELETE FROM user_sessions WHERE id_hash = p_replace_hash;
+  END IF;
+  INSERT INTO user_sessions (id_hash, user_id, tenant_id, role_code, auth_method, id_token, ip_address, user_agent, expires_at)
+  VALUES (p_id_hash, p_user_id, p_tenant_id, p_role_code, p_auth_method, p_id_token, p_ip, LEFT(p_user_agent, 255),
+          DATE_ADD(NOW(), INTERVAL p_ttl_minutes MINUTE));
+END$$
+
+-- Sesion vigente con los datos de la cuenta. Deja de valer si vencio, si el
+-- usuario o su tenant se desactivaron o si su rol cambio.
+CREATE PROCEDURE sp_session_get(IN p_id_hash CHAR(64))
+BEGIN
+  SELECT s.user_id, s.tenant_id, s.role_code, s.base_role_code, s.base_tenant_id, s.auth_method, s.expires_at,
+         u.full_name, u.email, u.must_change_password,
+         t.logo_path AS tenant_logo_path, t.brand_color AS tenant_brand_color,
+         bt.logo_path AS base_tenant_logo_path, bt.brand_color AS base_tenant_brand_color
+  FROM user_sessions s
+  JOIN users u ON u.id = s.user_id AND u.is_deleted = FALSE AND u.is_active = TRUE
+  JOIN master_catalog_values v ON v.id = u.role_id AND v.code = COALESCE(s.base_role_code, s.role_code)
+  LEFT JOIN tenants ut ON ut.id = u.tenant_id
+  LEFT JOIN master_catalog_values uts ON uts.id = ut.status_id
+  LEFT JOIN tenants t ON t.id = s.tenant_id
+  LEFT JOIN tenants bt ON bt.id = s.base_tenant_id
+  WHERE s.id_hash = p_id_hash AND s.expires_at > NOW()
+    AND (ut.id IS NULL OR (ut.is_deleted = FALSE AND uts.code = 'active'));
+END$$
+
+-- Modo alumno: cambia el rol de la sesion (base = rol real para volver).
+CREATE PROCEDURE sp_session_set_role(
+  IN p_id_hash CHAR(64), IN p_tenant_id BIGINT UNSIGNED, IN p_role_code VARCHAR(40), IN p_base_role_code VARCHAR(40), IN p_base_tenant_id BIGINT UNSIGNED
+)
+BEGIN
+  UPDATE user_sessions
+  SET tenant_id = p_tenant_id, role_code = p_role_code, base_role_code = p_base_role_code, base_tenant_id = p_base_tenant_id
+  WHERE id_hash = p_id_hash AND expires_at > NOW();
+END$$
+
+-- Cierra la sesion; devuelve el metodo e id_token para el cierre en el SSO.
+CREATE PROCEDURE sp_session_delete(IN p_id_hash CHAR(64))
+BEGIN
+  SELECT auth_method, id_token FROM user_sessions WHERE id_hash = p_id_hash;
+  DELETE FROM user_sessions WHERE id_hash = p_id_hash;
+END$$
+
+CREATE PROCEDURE sp_sso_request_create(
+  IN p_id_hash CHAR(64), IN p_state VARCHAR(128), IN p_nonce VARCHAR(128), IN p_code_verifier VARCHAR(128), IN p_return_to VARCHAR(512), IN p_ttl_minutes INT
+)
+BEGIN
+  DELETE FROM sso_auth_requests WHERE expires_at <= NOW();
+  INSERT INTO sso_auth_requests (id_hash, state, nonce, code_verifier, return_to, expires_at)
+  VALUES (p_id_hash, p_state, p_nonce, p_code_verifier, p_return_to, DATE_ADD(NOW(), INTERVAL p_ttl_minutes MINUTE));
+END$$
+
+-- Toma (y borra) el login en curso: un state solo sirve una vez.
+CREATE PROCEDURE sp_sso_request_take(IN p_id_hash CHAR(64))
+BEGIN
+  SELECT state, nonce, code_verifier, return_to FROM sso_auth_requests WHERE id_hash = p_id_hash AND expires_at > NOW();
+  DELETE FROM sso_auth_requests WHERE id_hash = p_id_hash;
+END$$
+
+-- Identificador del tenant en el Baul (claim tenant_id). Solo super_admin.
+CREATE PROCEDURE sp_tenants_set_sso(IN p_actor_role VARCHAR(80), IN p_tenant_id BIGINT UNSIGNED, IN p_sso_tenant_id VARCHAR(100))
+BEGIN
+  IF p_actor_role <> 'super_admin' THEN
+    SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'not_authorized';
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM tenants WHERE id = p_tenant_id AND is_deleted = FALSE) THEN
+    SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'tenant_not_found';
+  END IF;
+  IF p_sso_tenant_id IS NOT NULL AND EXISTS (SELECT 1 FROM tenants WHERE sso_tenant_id = p_sso_tenant_id AND id <> p_tenant_id) THEN
+    SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'sso_tenant_in_use';
+  END IF;
+  UPDATE tenants SET sso_tenant_id = p_sso_tenant_id, updated_at = NOW() WHERE id = p_tenant_id;
 END$$
 
 DELIMITER ;

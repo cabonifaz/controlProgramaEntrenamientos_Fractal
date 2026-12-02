@@ -1,3 +1,4 @@
+import crypto from 'node:crypto'
 import path from 'node:path'
 import { createRequire } from 'node:module'
 import express from 'express'
@@ -231,9 +232,24 @@ const PAGE = `<!doctype html>
 </body>
 </html>`
 
+// CSP propia de esta pagina: su unico script inline se permite por hash.
+const INLINE_SCRIPT = PAGE.slice(PAGE.lastIndexOf('<script>') + '<script>'.length, PAGE.lastIndexOf('</script>'))
+const DOCS_CSP = [
+  "default-src 'self'",
+  `script-src 'self' 'sha256-${crypto.createHash('sha256').update(INLINE_SCRIPT).digest('base64')}'`,
+  "style-src 'self' 'unsafe-inline'",
+  "img-src 'self' data:",
+  "connect-src 'self'",
+  "object-src 'none'",
+  "base-uri 'self'",
+  "form-action 'self'",
+  "frame-ancestors 'none'",
+].join('; ')
+
 export function registerExternalApiDocs(app) {
   app.use('/api/external/docs/assets', express.static(SWAGGER_DIR, { index: false, maxAge: '7d' }))
   app.get(['/api/external/docs', '/api/external/docs/'], (_req, res) => {
+    res.set('Content-Security-Policy', DOCS_CSP)
     res.set('X-Robots-Tag', 'noindex, nofollow')
     res.set('Cache-Control', 'no-cache')
     res.type('html').send(PAGE)

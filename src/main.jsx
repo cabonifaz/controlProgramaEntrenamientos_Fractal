@@ -22,7 +22,7 @@ import { CourseCatalogPanel, STUDENT_MODE_REFRESH_EVENT, STUDENT_MODE_REQUEST_EV
 import { getPublicProgramRoute, PublicProgramApp } from './public.jsx'
 import { getInvitationRoute, InvitationApp } from './invitation.jsx'
 import { apiRequest } from './api'
-import { clearSession, loadActiveSection, loadSession, saveActiveSection, saveSession, sessionIsRemembered, SESSION_EXPIRED_EVENT } from './session'
+import { buildSession, clearSession, currentReturnTo, fetchAuthConfig, fetchSession, goToSsoLogin, loadActiveSection, logoutEverywhere, saveActiveSection, SESSION_EXPIRED_EVENT } from './session'
 import './styles.css'
 
 const roles = {
@@ -44,6 +44,9 @@ const INSTRUCTOR_PANEL_BY_NAV = { Inicio: RealDashboard, Avance: ProgressPanel, 
 const STUDENT_PANEL_BY_NAV = { Inicio: RealDashboard, Cursos: CourseCatalogPanel, Avance: ProgressPanel, 'Mi horario': StudentSchedulePanel, 'Mis temas': StudentTopicsOverview, 'Mi inducción': MyInductionPanel, Permisos: LeaveRequestsPanel, Asistencia: StudentAttendanceView, Alertas: AlertsPanel, 'Mi perfil': StudentProfilePanel, Ayuda: HelpPanel, Soporte: SupportPanel, 'Mi cuenta': ChangePasswordPanel }
 const SECTION_PANELS_BY_ROLE = { admin: ADMIN_PANEL_BY_NAV, superAdmin: ADMIN_PANEL_BY_NAV, instructor: INSTRUCTOR_PANEL_BY_NAV, student: STUDENT_PANEL_BY_NAV }
 
+// Login de emergencia (solo administradores) cuando el SSO del Baul esta activo.
+const isEmergencyPath = () => /^\/(acceso-admin\/?$|t\/)/.test(window.location.pathname)
+
 function getTenantSlugFromPath() {
   const match = window.location.pathname.match(/^\/t\/([a-z0-9-]+)\/?$/i)
   return match ? match[1] : null
@@ -54,14 +57,15 @@ const LOGIN_ERRORS = {
   invitation_pending: 'Todavía no creaste tu contraseña. Abre el enlace de invitación que te compartieron (si venció, pide uno nuevo a tu administrador).',
   'User or tenant is inactive': 'Tu cuenta o tu organización está inactiva.',
   'Account temporarily locked, try again later': 'Demasiados intentos fallidos. Espera 15 minutos e inténtalo de nuevo.',
+  legacy_login_admins_only: 'El ingreso con contraseña es solo para administradores. Entra desde el Baúl.',
+  legacy_login_disabled: 'El ingreso con contraseña está desactivado. Entra desde el Baúl.',
 }
 
-function Login({ onLogin, tenantSlug, branding }) {
+function Login({ onLogin, tenantSlug, branding, emergency = false }) {
   const [email, setEmail] = useState('')
   const [password, setPassword] = useState('')
   const [error, setError] = useState('')
   const [loading, setLoading] = useState(false)
-  const [remember, setRemember] = useState(true)
   const [showPassword, setShowPassword] = useState(false)
   // "Olvide mi clave": la solicitud le llega al administrador.
   const [forgot, setForgot] = useState(false)
@@ -107,12 +111,12 @@ function Login({ onLogin, tenantSlug, branding }) {
         setError(LOGIN_ERRORS[body.message] || body.message || 'No se pudo iniciar sesion')
         return
       }
-      const role = roleKeyByCode[body.user?.roleCode]
-      if (!role) {
+      const next = buildSession(body.user)
+      if (!next) {
         setError('Rol de cuenta no reconocido')
         return
       }
-      onLogin({ role, token: body.token, profile: body.user }, remember)
+      onLogin(next)
     } catch {
       setError('No se pudo conectar con el servidor')
     } finally {
@@ -127,10 +131,10 @@ function Login({ onLogin, tenantSlug, branding }) {
     ? <img src={branding.logoUrl} alt={brandName || 'Logo'} className="logo-mark logo-mark-image" />
     : <div className="logo-mark">F</div>
 
-  return <main className="login-shell" style={brandStyle}><section className="login-art"><div className="logo-mark">{branding?.logoUrl ? <img src={branding.logoUrl} alt={brandName || 'Logo'} className="logo-mark-image" /> : 'F'}</div><p className="kicker">{brandName ? brandName.toUpperCase() : 'FRACTAL'} · TRAINING OS</p><h1>Aprender. Aplicar.<br /><em>Transformar.</em></h1><p className="art-copy">El espacio operativo donde cada talento convierte conocimiento en resultados visibles.</p><div className="art-foot"><span>01</span><span className="line" /><span>Control de entrenamiento</span></div></section><section className="login-panel">{forgot ? <form className="login-form" onSubmit={handleForgot}><div className="mobile-logo logo-mark">{logoMark}</div><p className="kicker">Recuperar acceso</p><h2>¿Olvidaste tu contraseña?</h2>{forgotSent ? <><p className="temp-password-box" role="status">{forgotByEmail ? <>Listo. Si <b>{email}</b> está registrado, te enviamos un correo con un enlace personal para crear una nueva contraseña. Revisa también la carpeta de spam.</> : <>Listo. Si <b>{email}</b> está registrado, tu administrador recibió la solicitud y te compartirá un enlace personal para crear una nueva contraseña.</>}</p><button type="button" className="primary full" onClick={() => { setForgot(false); setForgotSent(false) }}>Volver a ingresar</button></> : <><p className="muted">Escribe tu correo y te enviaremos un enlace de un solo uso para crear una nueva contraseña.</p><label>Correo corporativo<input type="email" placeholder="tu@fractal.com" value={email} onChange={(e) => setEmail(e.target.value)} required autoFocus /></label>{error && <p className="form-error">{error}</p>}<button type="submit" className="primary full" disabled={loading}>{loading ? 'Enviando…' : 'Enviar solicitud'}</button><button type="button" className="text-button login-back" onClick={() => { setForgot(false); setError('') }}>← Volver a ingresar</button></>}</form> : <form className="login-form" onSubmit={handleSubmit}><div className="mobile-logo logo-mark">{logoMark}</div><p className="kicker">Bienvenido de nuevo</p><h2>Ingresa a tu espacio{brandName ? ` · ${brandName}` : ''}</h2><p className="muted">Tu rol se determina automáticamente al autenticarte.</p><label>Correo corporativo<input type="email" placeholder="tu@fractal.com" value={email} onChange={(e) => setEmail(e.target.value)} required /></label><label>Contraseña<div className="password"><input type={showPassword ? 'text' : 'password'} placeholder="••••••••" value={password} onChange={(e) => setPassword(e.target.value)} required /><button type="button" className="password-toggle" onClick={() => setShowPassword((v) => !v)} aria-pressed={showPassword}>{showPassword ? 'Ocultar' : 'Mostrar'}</button></div></label><div className="form-row"><label className="check"><input type="checkbox" checked={remember} onChange={(e) => setRemember(e.target.checked)} /> Recordarme</label><button type="button" className="text-button forgot-link" onClick={() => { setForgot(true); setError('') }}>¿Olvidaste tu contraseña?</button></div>{error && <p className="form-error">{error}</p>}<button type="submit" className="primary full" disabled={loading}>{loading ? 'Ingresando…' : <>Entrar <span>→</span></>}</button><p className="login-note">Acceso seguro · Tu información está protegida</p></form>}</section></main>
+  return <main className="login-shell" style={brandStyle}><section className="login-art"><div className="logo-mark">{branding?.logoUrl ? <img src={branding.logoUrl} alt={brandName || 'Logo'} className="logo-mark-image" /> : 'F'}</div><p className="kicker">{brandName ? brandName.toUpperCase() : 'FRACTAL'} · TRAINING OS</p><h1>Aprender. Aplicar.<br /><em>Transformar.</em></h1><p className="art-copy">El espacio operativo donde cada talento convierte conocimiento en resultados visibles.</p><div className="art-foot"><span>01</span><span className="line" /><span>Control de entrenamiento</span></div></section><section className="login-panel">{forgot ? <form className="login-form" onSubmit={handleForgot}><div className="mobile-logo logo-mark">{logoMark}</div><p className="kicker">Recuperar acceso</p><h2>¿Olvidaste tu contraseña?</h2>{forgotSent ? <><p className="temp-password-box" role="status">{forgotByEmail ? <>Listo. Si <b>{email}</b> está registrado, te enviamos un correo con un enlace personal para crear una nueva contraseña. Revisa también la carpeta de spam.</> : <>Listo. Si <b>{email}</b> está registrado, tu administrador recibió la solicitud y te compartirá un enlace personal para crear una nueva contraseña.</>}</p><button type="button" className="primary full" onClick={() => { setForgot(false); setForgotSent(false) }}>Volver a ingresar</button></> : <><p className="muted">Escribe tu correo y te enviaremos un enlace de un solo uso para crear una nueva contraseña.</p><label>Correo corporativo<input type="email" placeholder="tu@fractal.com" value={email} onChange={(e) => setEmail(e.target.value)} required autoFocus /></label>{error && <p className="form-error">{error}</p>}<button type="submit" className="primary full" disabled={loading}>{loading ? 'Enviando…' : 'Enviar solicitud'}</button><button type="button" className="text-button login-back" onClick={() => { setForgot(false); setError('') }}>← Volver a ingresar</button></>}</form> : <form className="login-form" onSubmit={handleSubmit}><div className="mobile-logo logo-mark">{logoMark}</div><p className="kicker">Bienvenido de nuevo</p><h2>Ingresa a tu espacio{brandName ? ` · ${brandName}` : ''}</h2>{emergency ? <p className="login-emergency" role="note">Acceso de emergencia solo para administradores. Si no eres administrador, <a href="/auth/sso/login">entra desde el Baúl</a>.</p> : <p className="muted">Tu rol se determina automáticamente al autenticarte.</p>}<label>Correo corporativo<input type="email" placeholder="tu@fractal.com" value={email} onChange={(e) => setEmail(e.target.value)} required /></label><label>Contraseña<div className="password"><input type={showPassword ? 'text' : 'password'} placeholder="••••••••" value={password} onChange={(e) => setPassword(e.target.value)} required /><button type="button" className="password-toggle" onClick={() => setShowPassword((v) => !v)} aria-pressed={showPassword}>{showPassword ? 'Ocultar' : 'Mostrar'}</button></div></label><div className="form-row form-row-end"><button type="button" className="text-button forgot-link" onClick={() => { setForgot(true); setError('') }}>¿Olvidaste tu contraseña?</button></div>{error && <p className="form-error">{error}</p>}<button type="submit" className="primary full" disabled={loading}>{loading ? 'Ingresando…' : <>Entrar <span>→</span></>}</button><p className="login-note">Acceso seguro · Tu información está protegida</p></form>}</section></main>
 }
 
-function LoginGate({ onLogin }) {
+function LoginGate({ onLogin, emergency }) {
   const tenantSlug = getTenantSlugFromPath()
   const [status, setStatus] = useState(tenantSlug ? 'loading' : 'ready')
   const [branding, setBranding] = useState(null)
@@ -148,13 +152,27 @@ function LoginGate({ onLogin }) {
   if (status === 'loading') return <main className="login-shell"><section className="login-panel"><p className="muted">Cargando…</p></section></main>
   if (status === 'not_found') return <main className="login-shell"><section className="login-panel"><div className="login-form"><h2>Tenant no encontrado</h2><p className="muted">Este link de acceso no corresponde a ningún tenant activo. Verifica la URL con tu administrador.</p></div></section></main>
 
-  return <Login onLogin={onLogin} tenantSlug={tenantSlug} branding={branding} />
+  return <Login onLogin={onLogin} tenantSlug={tenantSlug} branding={branding} emergency={emergency} />
 }
 
 function App() {
-  // La sesion se guarda en el navegador: recargar no la cierra.
-  const [session, setSession] = useState(() => loadSession())
-  const [active, setActiveState] = useState(() => (loadSession() && loadActiveSection()) || 'Inicio')
+  // La sesion vive en el servidor (cookie HttpOnly): al cargar se pregunta
+  // quien es el usuario. undefined = todavia cargando.
+  const [session, setSession] = useState(undefined)
+  const [authConfig, setAuthConfig] = useState(null)
+  const [active, setActiveState] = useState(() => loadActiveSection() || 'Inicio')
+  useEffect(() => {
+    let alive = true
+    Promise.all([fetchSession().catch(() => null), fetchAuthConfig()]).then(([current, config]) => {
+      if (!alive) return
+      setAuthConfig(config)
+      // Con el SSO activo, sin sesion se ingresa por el Baul (salvo el login de emergencia).
+      if (!current && config.sso && !(config.legacy === 'admins' && isEmergencyPath())) return goToSsoLogin(currentReturnTo())
+      if (!current) clearSession()
+      setSession(current)
+    })
+    return () => { alive = false }
+  }, [])
   const [menuOpen, setMenuOpen] = useState(false)
   const [sidebarMode, setSidebarModeState] = useState(() => {
     try { return localStorage.getItem(SIDEBAR_KEY) || 'expanded' } catch { return 'expanded' }
@@ -174,23 +192,28 @@ function App() {
     setActiveState(section)
   }
 
-  function handleLogin(newSession, remember) {
-    saveSession(newSession, remember)
+  function handleLogin(newSession) {
     setActive('Inicio')
     setSession(newSession)
+    if (isEmergencyPath()) window.history.replaceState(null, '', '/')
   }
 
+  // Cierra la sesion aqui y, si se entro por el Baul, tambien alli.
   function logout() {
-    clearSession()
-    setActiveState('Inicio')
-    setSession(null)
+    logoutEverywhere()
   }
 
-  // El servidor rechazo el token (vencido o invalido): de vuelta al login.
+  // El servidor ya no tiene la sesion (vencio o se cerro): de vuelta al ingreso.
   useEffect(() => {
-    window.addEventListener(SESSION_EXPIRED_EVENT, logout)
-    return () => window.removeEventListener(SESSION_EXPIRED_EVENT, logout)
-  }, [])
+    const expired = () => {
+      clearSession()
+      if (authConfig?.sso) return goToSsoLogin(currentReturnTo())
+      setActiveState('Inicio')
+      setSession(null)
+    }
+    window.addEventListener(SESSION_EXPIRED_EVENT, expired)
+    return () => window.removeEventListener(SESSION_EXPIRED_EVENT, expired)
+  }, [authConfig])
 
   // Sesion restaurada del navegador: se confirma con el servidor al cargar
   // (si la rechaza, apiRequest dispara SESSION_EXPIRED_EVENT).
@@ -244,11 +267,10 @@ function App() {
     if (switching) return
     setSwitching(true)
     try {
-      const body = await apiRequest('/api/auth/student-mode', { method: 'POST', token: session.token, body: { on } })
+      const body = await apiRequest('/api/auth/student-mode', { method: 'POST', body: { on } })
       const next = on
-        ? { role: 'student', token: body.token, profile: { ...session.profile, ...body.user }, baseRole: session.role, baseProfile: session.profile }
-        : { role: session.baseRole, token: body.token, profile: session.baseProfile }
-      saveSession(next, sessionIsRemembered())
+        ? { role: 'student', token: `${session.profile.id}:student`, profile: { ...session.profile, ...body.user }, baseRole: session.role, baseProfile: session.profile }
+        : { role: session.baseRole, token: `${session.baseProfile.id}:${session.baseProfile.roleCode}`, profile: session.baseProfile }
       setActive('Inicio')
       setSession(next)
     } catch (err) {
@@ -258,7 +280,8 @@ function App() {
     }
   }
 
-  if (!session) return <LoginGate onLogin={handleLogin} />
+  if (session === undefined) return <main className="login-shell"><section className="login-panel"><p className="muted" role="status">Cargando…</p></section></main>
+  if (!session) return <LoginGate onLogin={handleLogin} emergency={Boolean(authConfig?.sso)} />
   const role = session.role
   const account = roles[role]
   const displayName = session.profile?.fullName || account.name

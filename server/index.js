@@ -6,8 +6,13 @@ import { fileURLToPath } from 'node:url'
 import ExcelJS from 'exceljs'
 import crypto from 'node:crypto'
 import { callProcedure } from './db.js'
-import { hashPassword, signSessionToken, verifyPassword, signMaterialToken, verifyMaterialToken } from './auth.js'
+import { hashPassword, verifyPassword, signMaterialToken, verifyMaterialToken } from './auth.js'
 import { authenticate } from './middleware/authenticate.js'
+import { sessions, sessionProfile } from './session.js'
+import { createSso, ADMIN_ROLES } from './sso.js'
+import { registerSsoAccessRoute } from './ssoAccess.js'
+import { securityHeaders, rejectCrossSiteWrites } from './security.js'
+import { securityEvent } from './securityLog.js'
 import { mapStoredProcedureError } from './errors.js'
 import { uploadLogo, uploadSpreadsheet, uploadEvidenceImage, PUBLIC_IMAGE_EXTENSIONS, UPLOADS_DIR } from './uploads.js'
 import { registerPublicProgramRoutes, renderPublicProgramHtml } from './publicPrograms.js'
@@ -54,6 +59,13 @@ const TOPIC_DURATION_MINUTES = 45
 // Railway pone un proxy delante: sin esto req.ip seria la IP del proxy y el
 // freno anti-abuso del formulario publico trataria a todos como uno solo.
 app.set('trust proxy', 1)
+app.disable('x-powered-by')
+
+// SSO del Baul (OIDC). Sin las variables SSO_* queda inactivo y el login
+// con contrasena sigue igual que siempre para todos.
+const sso = createSso()
+app.use(securityHeaders({ sso }))
+app.use(rejectCrossSiteWrites)
 // 2 MB en general; la importacion de material (JSON de TODOS los temas de
 // un curso generado por una IA de una sola vez) admite hasta 25 MB, solo
 // en esa ruta para no abrir el resto de la API a peticiones enormes.
@@ -94,6 +106,9 @@ app.get('/api/catalogs/:code', async (req, res) => {
   }
 })
 
+sso.register(app)
+registerSsoAccessRoute(app, { sso })
+
 // Publico a proposito: el login propio de un tenant (/t/:slug) necesita su
 // logo y color ANTES de autenticar a nadie. No expone contacto ni datos internos.
 app.get('/api/public/tenants/:slug/branding', async (req, res) => {
@@ -122,6 +137,12 @@ app.post('/api/auth/login', async (req, res) => {
   const { email, password, tenantSlug } = req.body || {}
   if (typeof email !== 'string' || !email.includes('@') || typeof password !== 'string' || !password) {
     return res.status(400).json({ message: 'Invalid request format' })
+  }
+  // Con el SSO del Baul activo y LEGACY_LOGIN_ENABLED distinto de true, no
+  // hay login con contrasena.
+  if (sso.legacyPolicy === 'off') {
+    securityEvent('legacy_login_blocked', { reason: 'disabled', ip: req.ip })
+    return res.status(403).json({ message: 'legacy_login_disabled' })
   }
 
   const ip = req.ip
@@ -175,20 +196,27 @@ app.post('/api/auth/login', async (req, res) => {
 
     const passwordMatches = await verifyPassword(password, context.password_hash)
     await callProcedure('sp_auth_register_login_result', { p_user_id: context.user_id, p_success: passwordMatches })
+    // Con el SSO activo, la contrasena es solo respaldo de emergencia de administradores.
+    const blockedByPolicy = passwordMatches && sso.legacyPolicy === 'admins' && !ADMIN_ROLES.has(context.role_code)
     await callProcedure('sp_auth_log_access', {
       p_user_id: context.user_id, p_tenant_id: context.tenant_id, p_email: email, p_role_code: context.role_code,
-      p_success: passwordMatches, p_failure_reason: passwordMatches ? null : 'bad_password', p_ip: ip, p_user_agent: userAgent,
+      p_success: passwordMatches && !blockedByPolicy,
+      p_failure_reason: !passwordMatches ? 'bad_password' : blockedByPolicy ? 'legacy_admins_only' : null, p_ip: ip, p_user_agent: userAgent,
     })
 
     if (!passwordMatches) {
       return res.status(401).json({ message: 'Invalid credentials' })
     }
+    if (blockedByPolicy) {
+      securityEvent('legacy_login_blocked', { reason: 'admins_only', userId: context.user_id, ip })
+      return res.status(403).json({ message: 'legacy_login_admins_only' })
+    }
 
-    const token = signSessionToken({
-      userId: context.user_id, tenantId: context.tenant_id, roleCode: context.role_code, fullName: context.full_name,
+    await sessions.start(req, res, {
+      userId: context.user_id, tenantId: context.tenant_id, roleCode: context.role_code, authMethod: 'password',
     })
+    securityEvent('login_success', { method: 'password', userId: context.user_id, tenantId: context.tenant_id ?? undefined, role: context.role_code, ip })
     res.json({
-      token,
       user: {
         id: context.user_id, tenantId: context.tenant_id, fullName: context.full_name,
         email: context.email, roleCode: context.role_code, mustChangePassword: !!context.must_change_password,
@@ -201,8 +229,9 @@ app.post('/api/auth/login', async (req, res) => {
   }
 })
 
+// Datos de la sesion actual (la pantalla ya no guarda nada en el navegador).
 app.get('/api/auth/me', authenticate, (req, res) => {
-  res.json({ user: req.user })
+  res.set('Cache-Control', 'no-store').json(sessionProfile(req.sessionRow))
 })
 
 // "Modo alumno": un profesor, admin o super admin inscrito como alumno en
@@ -230,17 +259,14 @@ app.post('/api/auth/student-mode', authenticate, async (req, res) => {
   try {
     if (!on) {
       if (!req.user.baseRoleCode) return res.status(400).json({ message: 'Invalid request format' })
-      const token = signSessionToken({ userId: req.user.id, tenantId: baseTenantId, roleCode: baseRole, fullName: req.user.fullName })
-      return res.json({ token, user: { roleCode: baseRole, tenantId: baseTenantId, baseRoleCode: null } })
+      await sessions.store.setRole(req.sessionIdHash, { tenantId: baseTenantId, roleCode: baseRole, baseRoleCode: null, baseTenantId: null })
+      return res.json({ user: { roleCode: baseRole, tenantId: baseTenantId, baseRoleCode: null } })
     }
     if (!STUDENT_MODE_ROLES.has(baseRole)) return res.status(403).json({ message: 'not_authorized' })
     const [ctx] = await callProcedure('sp_auth_student_context', { p_user_id: req.user.id })
     if (!ctx) return res.status(409).json({ message: 'not_enrolled' })
-    const token = signSessionToken({
-      userId: req.user.id, tenantId: ctx.tenant_id, roleCode: 'student', fullName: req.user.fullName, baseRole, baseTenantId,
-    })
+    await sessions.store.setRole(req.sessionIdHash, { tenantId: ctx.tenant_id, roleCode: 'student', baseRoleCode: baseRole, baseTenantId })
     res.json({
-      token,
       user: {
         roleCode: 'student', tenantId: ctx.tenant_id, baseRoleCode: baseRole,
         tenantLogoUrl: ctx.tenant_logo_path ? `/uploads/${ctx.tenant_logo_path}` : null, tenantBrandColor: ctx.tenant_brand_color || null,
@@ -279,7 +305,7 @@ app.post('/api/auth/change-password', authenticate, async (req, res) => {
 // Acceso perdido: el admin genera un enlace para que la persona cree una
 // contrasena nueva (POST /api/users/:id/invitation, ver server/invitations.js).
 // Ya no existen contrasenas temporales.
-registerInvitationRoutes(app)
+registerInvitationRoutes(app, { sso })
 registerProgressRoutes(app)
 registerProfileRoutes(app)
 registerFeedbackRoutes(app)
@@ -342,6 +368,23 @@ app.post('/api/tenants/:id/contact', authenticate, async (req, res) => {
     await callProcedure('sp_tenants_set_contact', {
       p_actor_user_id: req.user.id, p_actor_role: req.user.roleCode, p_tenant_id: tenantId, p_contact_user_id: contactUserId,
     })
+    res.json({ ok: true })
+  } catch (err) {
+    const { status, message } = mapStoredProcedureError(err)
+    res.status(status).json({ message })
+  }
+})
+
+// Identificador del tenant en el Baul (claim tenant_id del SSO). Solo super_admin.
+app.put('/api/tenants/:id/sso', authenticate, async (req, res) => {
+  const tenantId = Number(req.params.id)
+  const raw = req.body?.ssoTenantId
+  const value = typeof raw === 'string' ? raw.trim() : raw
+  if (!Number.isInteger(tenantId) || !(value === null || value === '' || (typeof value === 'string' && /^[A-Za-z0-9._:-]{1,100}$/.test(value)))) {
+    return res.status(400).json({ message: 'Invalid request format' })
+  }
+  try {
+    await callProcedure('sp_tenants_set_sso', { p_actor_role: req.user.roleCode, p_tenant_id: tenantId, p_sso_tenant_id: value || null })
     res.json({ ok: true })
   } catch (err) {
     const { status, message } = mapStoredProcedureError(err)
@@ -2319,15 +2362,41 @@ if (process.env.NODE_ENV === 'production') {
     res.set('Cache-Control', NO_CACHE)
     res.type('html').send(await renderPublicProgramHtml(indexHtml, req, req.params.tenantSlug, req.params.programSlug))
   })
+  app.get('/index.html', (_req, res) => res.redirect(301, '/'))
+  // index: false: "/" no se sirve aqui sino abajo, donde se exige sesion si el SSO esta activo.
   app.use(express.static(dist, {
+    index: false,
     setHeaders(res, filePath) {
       res.setHeader('Cache-Control', filePath.includes(`${path.sep}assets${path.sep}`) ? 'public, max-age=31536000, immutable' : NO_CACHE)
     },
   }))
   // Middleware, not a '*' route pattern: Express 5's path-to-regexp no
   // longer accepts a bare '*' as a route path.
-  app.use((_req, res) => res.set('Cache-Control', NO_CACHE).sendFile(path.join(dist, 'index.html')))
+  // Con el SSO activo, toda pantalla protegida sin sesion va al Baul (con la
+  // ruta de destino). Quedan libres la web publica, las invitaciones y, solo
+  // si el respaldo esta habilitado, el login de emergencia (/acceso-admin, /t/<slug>).
+  const PUBLIC_PAGES = /^\/(p|invitacion)\//
+  const LEGACY_PAGES = /^\/(acceso-admin\/?$|t\/)/
+  app.use(async (req, res) => {
+    res.set('Cache-Control', NO_CACHE)
+    const isPage = req.method === 'GET' && !req.path.startsWith('/api/') && !req.path.startsWith('/auth/')
+    const isPublic = PUBLIC_PAGES.test(req.path) || (sso.legacyPolicy === 'admins' && LEGACY_PAGES.test(req.path))
+    if (isPage && sso.active && !isPublic) {
+      const found = await sessions.load(req).catch(() => null)
+      if (!found) return res.redirect(302, sso.loginUrl(req.originalUrl))
+    }
+    res.sendFile(path.join(dist, 'index.html'))
+  })
 }
+
+// Errores no controlados: mensaje generico al usuario, detalle solo en el log.
+app.use((err, req, res, _next) => {
+  console.error(JSON.stringify({ level: 'error', path: req.path, code: err?.code || err?.name || 'error', message: String(err?.message || '').slice(0, 200) }))
+  if (res.headersSent) return
+  res.status(err?.status && err.status < 500 ? err.status : 500).json({ message: err?.status && err.status < 500 ? 'Invalid request' : 'Unexpected server error' })
+})
+
+sso.start()
 
 startClassReminders()
 startSlackReminders()

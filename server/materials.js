@@ -207,7 +207,9 @@ export function isSolutionsPath(segments) {
 // pide fuentes, fetch() y <script type="module"> con CORS: el permiso ya
 // es el token de la URL, asi que abrir CORS no expone nada nuevo.
 export const MATERIAL_RESPONSE_HEADERS = {
-  'Content-Security-Policy': 'sandbox allow-scripts allow-forms allow-modals allow-popups allow-popups-to-escape-sandbox allow-downloads',
+  // frame-ancestors/X-Frame-Options: el material se muestra en un iframe de la propia app.
+  'Content-Security-Policy': "sandbox allow-scripts allow-forms allow-modals allow-popups allow-popups-to-escape-sandbox allow-downloads; frame-ancestors 'self'",
+  'X-Frame-Options': 'SAMEORIGIN',
   'Access-Control-Allow-Origin': '*',
   'X-Content-Type-Options': 'nosniff',
   'Referrer-Policy': 'no-referrer',

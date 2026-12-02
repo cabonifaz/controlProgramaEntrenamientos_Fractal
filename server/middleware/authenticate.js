@@ -1,24 +1,21 @@
-import { verifySessionToken } from '../auth.js'
+import { sessions as defaultSessions, sessionToUser } from '../session.js'
 
-export function authenticate(req, res, next) {
-  const header = req.headers.authorization || ''
-  const [scheme, token] = header.split(' ')
-  if (scheme !== 'Bearer' || !token) {
-    return res.status(401).json({ message: 'Missing session token' })
-  }
-  try {
-    const payload = verifySessionToken(token)
-    req.user = {
-      id: Number(payload.sub),
-      tenantId: payload.tenantId ?? null,
-      roleCode: payload.roleCode,
-      fullName: payload.fullName,
-      // Rol real cuando la sesion esta en modo alumno (si no, null).
-      baseRoleCode: payload.baseRole ?? null,
-      baseTenantId: payload.baseRole ? (payload.baseTenantId ?? null) : null,
+// La sesion viaja en una cookie HttpOnly (ver session.js), ya no en el
+// header Authorization. 401 'session_required' = no hay sesion vigente: la
+// pantalla manda al usuario a /auth/sso/login (o al login antiguo).
+export function makeAuthenticate(sessions = defaultSessions) {
+  return async function authenticate(req, res, next) {
+    try {
+      const found = await sessions.load(req)
+      if (!found) return res.status(401).json({ message: 'session_required' })
+      req.user = sessionToUser(found.row)
+      req.sessionIdHash = found.idHash
+      req.sessionRow = found.row
+      next()
+    } catch {
+      res.status(500).json({ message: 'Unexpected server error' })
     }
-    next()
-  } catch {
-    res.status(401).json({ message: 'Invalid or expired session' })
   }
 }
+
+export const authenticate = makeAuthenticate()
